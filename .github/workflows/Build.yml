@@ -1,17 +1,16 @@
 name: Build Loader
 
-# Titanic Loader v2.1 - fully custom mod loader, standalone (no vanilla profile needed).
+# Titanic Loader v3 (hybrid) - one installer .jar for the launcher's "Execute .jar".
 # Put at .github/workflows/build-loader.yml and push (or press Run workflow).
-# Artifact "TitanicLoader-modloader" = ONE .jar (icon is embedded inside it).
+# Artifact "TitanicLoader-modloader" = ONE .jar (icon embedded inside it).
 # Artifact "build-log" is always uploaded - send it to me if anything fails.
 #
-# How it works:
-#   1. Run the jar with the launcher's "Execute .jar". It fetches Minecraft's own version data from Mojang
-#      and writes ONE standalone profile "Titanic-Loader-<mc>" (no separate vanilla install, no inheritsFrom).
-#   2. At game start titanic.loader.TitanicBootstrap scans <gameDir>/mods, identifies Fabric / Quilt /
-#      NeoForge / Forge / legacy Forge / plain jars, unpacks Fabric+Quilt jar-in-jar libraries,
-#      puts everything on one classloader with Minecraft and launches the game.
-#   3. Log: <gameDir>/logs/titanic-loader.log
+# What the installer does:
+#   1. Installs a REAL mod runtime (NeoForge) so mods actually start - this is what was missing before.
+#   2. Adds Sinytra Connector + Forgified Fabric API so Fabric mods run next to NeoForge mods.
+#   3. Downloads FPS mods, quality-of-life mods and Xaero's minimap/world map (latest builds from Modrinth).
+#   4. Creates the profile "Titanic-Loader-<mc>".
+# Needs Java 21 selected for "Execute .jar" (NeoForge's installer requires it).
 
 on:
   push:
@@ -24,219 +23,56 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up JDK 21
         uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
-      - name: Write source, compile, build jar, self-test
+      - name: Write source, compile, build jar
         run: |
           set -o pipefail
-          mkdir -p logs loader_build
+          mkdir -p logs loader_build out
           {
             cd loader_build
-
-            cat > TitanicBootstrap.java <<'JAVAEOF'
-          package titanic.loader;
-
-          import java.io.*;
-          import java.lang.reflect.Method;
-          import java.net.*;
-          import java.nio.file.*;
-          import java.util.*;
-          import java.util.zip.*;
-
-          /** Runs inside the game: finds all mods, builds one classloader, launches Minecraft. */
-          public class TitanicBootstrap {
-              static PrintStream log = System.out;
-
-              static class Mod {
-                  File file;
-                  String kind;
-                  String id;
-              }
-
-              static String kind(ZipFile z) {
-                  if (z.getEntry("quilt.mod.json") != null) return "quilt";
-                  if (z.getEntry("fabric.mod.json") != null) return "fabric";
-                  if (z.getEntry("META-INF/neoforge.mods.toml") != null) return "neoforge";
-                  if (z.getEntry("META-INF/mods.toml") != null) return "forge";
-                  if (z.getEntry("mcmod.info") != null) return "legacy-forge";
-                  return "plain";
-              }
-
-              static String readEntry(ZipFile z, String name) {
-                  try {
-                      ZipEntry e = z.getEntry(name);
-                      if (e == null) return "";
-                      try (InputStream in = z.getInputStream(e); ByteArrayOutputStream o = new ByteArrayOutputStream()) {
-                          byte[] b = new byte[8192]; int n;
-                          while ((n = in.read(b)) > 0) o.write(b, 0, n);
-                          return new String(o.toByteArray(), "UTF-8");
-                      }
-                  } catch (IOException ex) {
-                      return "";
-                  }
-              }
-
-              static String find(String text, String regex) {
-                  java.util.regex.Matcher m = java.util.regex.Pattern.compile(regex).matcher(text);
-                  return m.find() ? m.group(1) : null;
-              }
-
-              static String idOf(ZipFile z, String kind, File f) {
-                  String id = null;
-                  if (kind.equals("fabric")) id = find(readEntry(z, "fabric.mod.json"), "\"id\"\\s*:\\s*\"([^\"]+)\"");
-                  else if (kind.equals("quilt")) id = find(readEntry(z, "quilt.mod.json"), "\"id\"\\s*:\\s*\"([^\"]+)\"");
-                  else if (kind.equals("neoforge")) id = find(readEntry(z, "META-INF/neoforge.mods.toml"), "modId\\s*=\\s*\"([^\"]+)\"");
-                  else if (kind.equals("forge")) id = find(readEntry(z, "META-INF/mods.toml"), "modId\\s*=\\s*\"([^\"]+)\"");
-                  else if (kind.equals("legacy-forge")) id = find(readEntry(z, "mcmod.info"), "\"modid\"\\s*:\\s*\"([^\"]+)\"");
-                  return id != null ? id : f.getName();
-              }
-
-              /** Fabric/Quilt jars can embed other jars (META-INF/jars/*.jar). Unpack them so they can load too. */
-              static void unpackNested(ZipFile z, File cache, List<File> out) throws IOException {
-                  Enumeration<? extends ZipEntry> en = z.entries();
-                  while (en.hasMoreElements()) {
-                      ZipEntry e = en.nextElement();
-                      String n = e.getName();
-                      if (n.startsWith("META-INF/jars/") && n.endsWith(".jar")) {
-                          File dest = new File(cache, n.substring(n.lastIndexOf('/') + 1));
-                          if (!dest.exists() || dest.length() != e.getSize()) {
-                              dest.getParentFile().mkdirs();
-                              try (InputStream in = z.getInputStream(e)) {
-                                  Files.copy(in, dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                              }
-                          }
-                          out.add(dest);
-                      }
-                  }
-              }
-
-              static List<Mod> scan(File gameDir, List<File> extra) {
-                  List<Mod> mods = new ArrayList<Mod>();
-                  File dir = new File(gameDir, "mods");
-                  File[] files = dir.listFiles();
-                  if (files == null) return mods;
-                  Arrays.sort(files);
-                  File cache = new File(gameDir, ".titanic/jij");
-                  for (File f : files) {
-                      String n = f.getName().toLowerCase();
-                      if (!f.isFile() || !(n.endsWith(".jar") || n.endsWith(".zip"))) continue;
-                      try (ZipFile z = new ZipFile(f)) {
-                          Mod m = new Mod();
-                          m.file = f;
-                          m.kind = kind(z);
-                          m.id = idOf(z, m.kind, f);
-                          if (m.kind.equals("fabric") || m.kind.equals("quilt")) unpackNested(z, cache, extra);
-                          mods.add(m);
-                      } catch (IOException ex) {
-                          log.println("[Titanic] SKIPPED unreadable file " + f.getName() + ": " + ex);
-                      }
-                  }
-                  return mods;
-              }
-
-              static String argValue(String[] a, String key, String def) {
-                  for (int i = 0; i < a.length - 1; i++) if (a[i].equals(key)) return a[i + 1];
-                  return def;
-              }
-
-              static String gameMainClass(File gameDir, String[] args) {
-                  String def = "net.minecraft.client.main.Main";
-                  try {
-                      String ver = argValue(args, "--version", null);
-                      if (ver != null) {
-                          File f = new File(gameDir, "versions/" + ver + "/titanic-main.txt");
-                          if (f.isFile()) return new String(Files.readAllBytes(f.toPath()), "UTF-8").trim();
-                      }
-                  } catch (Exception ignored) { }
-                  return def;
-              }
-
-              public static void main(String[] args) throws Throwable {
-                  if (args.length >= 2 && args[0].equals("--scan")) {
-                      List<File> extra = new ArrayList<File>();
-                      for (Mod m : scan(new File(args[1]), extra)) System.out.println("MOD " + m.kind + " " + m.id + " " + m.file.getName());
-                      return;
-                  }
-
-                  File gameDir = new File(argValue(args, "--gameDir", System.getProperty("user.dir")));
-                  gameDir.mkdirs();
-                  new File(gameDir, "logs").mkdirs();
-                  try {
-                      log = new PrintStream(new FileOutputStream(new File(gameDir, "logs/titanic-loader.log")), true, "UTF-8");
-                  } catch (IOException ignored) { }
-
-                  log.println("[Titanic] Titanic Loader starting. Game dir: " + gameDir);
-                  List<File> extra = new ArrayList<File>();
-                  List<Mod> mods = scan(gameDir, extra);
-
-                  List<URL> urls = new ArrayList<URL>();
-                  for (String s : System.getProperty("java.class.path", "").split(File.pathSeparator))
-                      if (s.length() > 0) urls.add(new File(s).toURI().toURL());
-
-                  int loaded = 0;
-                  for (Mod m : mods) {
-                      urls.add(m.file.toURI().toURL());
-                      loaded++;
-                      log.println("[Titanic] mod: " + m.id + "  (" + m.kind + ")  " + m.file.getName());
-                  }
-                  for (File f : extra) {
-                      urls.add(f.toURI().toURL());
-                      log.println("[Titanic] bundled library: " + f.getName());
-                  }
-                  log.println("[Titanic] " + loaded + " mod file(s) added to the game classpath.");
-
-                  ClassLoader parent = ClassLoader.getSystemClassLoader().getParent();
-                  URLClassLoader cl = new URLClassLoader(urls.toArray(new URL[0]), parent);
-                  Thread.currentThread().setContextClassLoader(cl);
-
-                  String main = gameMainClass(gameDir, args);
-                  log.println("[Titanic] Launching " + main);
-                  Class<?> c = cl.loadClass(main);
-                  Method m = c.getMethod("main", String[].class);
-                  try {
-                      m.invoke(null, (Object) args);
-                  } catch (java.lang.reflect.InvocationTargetException ite) {
-                      log.println("[Titanic] Game crashed: " + ite.getCause());
-                      throw ite.getCause();
-                  }
-              }
-          }
-          JAVAEOF
 
             cat > TitanicLoader.java <<'JAVAEOF'
           import java.awt.*;
           import java.awt.geom.AffineTransform;
           import java.awt.image.BufferedImage;
           import java.io.*;
+          import java.lang.reflect.Method;
           import java.net.*;
           import java.nio.charset.StandardCharsets;
           import java.nio.file.*;
-          import java.security.MessageDigest;
           import java.util.*;
           import java.util.List;
           import java.util.Map;
           import java.util.function.Consumer;
+          import java.util.jar.JarFile;
           import javax.swing.*;
 
           public class TitanicLoader {
-              static final String VERSION = "2.1";
-              static final String UA = "TitanicLoader/" + VERSION;
-              static final String MANIFEST = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
-              static final String BOOT = "titanic.loader.TitanicBootstrap";
+              static final String VERSION = "3.0";
+              static final String UA = "TitanicLoader/" + VERSION + " (custom mod loader installer)";
+              static final String NF_VERSIONS = "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge";
+              static final String NF_MAVEN = "https://maven.neoforged.net/releases/net/neoforged/neoforge/";
 
-              // ---------- tiny JSON reader/writer (keeps every field of Mojang's version file intact) ----------
+              // Modrinth project slugs. Anything missing for your Minecraft version is skipped and logged.
+              static final String[][] GROUPS = {
+                  {"Fabric mod support", "connector", "forgified-fabric-api"},
+                  {"FPS", "sodium", "lithium", "ferrite-core", "entityculling", "immediatelyfast", "modernfix", "moreculling", "badoptimizations", "dynamic-fps"},
+                  {"Quality of life", "jade", "appleskin", "mouse-tweaks", "jei"},
+                  {"Minimap", "xaeros-minimap", "xaeros-world-map"}
+              };
+
+              // ---------- tiny JSON reader/writer (keeps every field intact) ----------
               static class Raw { final String t; Raw(String t) { this.t = t; } }
 
               static class Json {
                   final String s; int p;
                   Json(String s) { this.s = s; }
-
                   static Object parse(String s) { return new Json(s).val(); }
-
                   void ws() { while (p < s.length() && Character.isWhitespace(s.charAt(p))) p++; }
 
                   Object val() {
@@ -251,7 +87,7 @@ jobs:
                               ws();
                               String k = str();
                               ws();
-                              p++; // ':'
+                              p++;
                               m.put(k, val());
                               ws();
                               if (s.charAt(p++) == '}') return m;
@@ -366,90 +202,161 @@ jobs:
                   Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING);
               }
 
-              static String sha1(File f) throws Exception {
-                  MessageDigest md = MessageDigest.getInstance("SHA-1");
-                  try (InputStream in = new FileInputStream(f)) {
-                      byte[] b = new byte[16384]; int n;
-                      while ((n = in.read(b)) > 0) md.update(b, 0, n);
-                  }
-                  StringBuilder sb = new StringBuilder();
-                  for (byte x : md.digest()) sb.append(String.format("%02x", x));
-                  return sb.toString();
+              static String readAll(File f) throws IOException {
+                  return new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
               }
 
-              static File selfJar() throws Exception {
-                  return new File(TitanicLoader.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+              // ---------- mods from Modrinth ----------
+              @SuppressWarnings("unchecked")
+              static void bundleMods(File modsDir, String mc, Consumer<String> log) {
+                  modsDir.mkdirs();
+                  for (String[] g : GROUPS) {
+                      log.accept("== " + g[0] + " ==");
+                      for (int i = 1; i < g.length; i++) {
+                          String slug = g[i];
+                          try {
+                              String q = "https://api.modrinth.com/v2/project/" + slug + "/version?loaders=%5B%22neoforge%22%5D&game_versions=%5B%22" + mc + "%22%5D";
+                              List<Object> versions = (List<Object>) Json.parse(http(q));
+                              if (versions.isEmpty()) { log.accept("  skipped " + slug + " (no NeoForge " + mc + " build)"); continue; }
+                              Map<String, Object> v = (Map<String, Object>) versions.get(0);
+                              List<Object> files = (List<Object>) v.get("files");
+                              Map<String, Object> pick = (Map<String, Object>) files.get(0);
+                              for (Object o : files) {
+                                  Map<String, Object> m = (Map<String, Object>) o;
+                                  if (m.get("primary") instanceof Raw && ((Raw) m.get("primary")).t.equals("true")) { pick = m; break; }
+                              }
+                              String name = (String) pick.get("filename");
+                              File dest = new File(modsDir, name);
+                              if (dest.exists()) { log.accept("  have " + name); continue; }
+                              log.accept("  downloading " + name);
+                              download((String) pick.get("url"), dest);
+                          } catch (Exception e) {
+                              log.accept("  skipped " + slug + " (" + e.getMessage() + ")");
+                          }
+                      }
+                  }
+              }
+
+              // ---------- NeoForge ----------
+              @SuppressWarnings("unchecked")
+              static String pickNeoForge(String mc, Consumer<String> log) throws IOException {
+                  String[] p = mc.split("\\.");
+                  if (p.length < 2) throw new IOException("Bad Minecraft version: " + mc);
+                  String prefix = p[1] + "." + (p.length > 2 ? p[2] : "0") + ".";
+                  try {
+                      Map<String, Object> m = (Map<String, Object>) Json.parse(http(NF_VERSIONS));
+                      String best = null; int bestN = -1;
+                      for (Object o : (List<Object>) m.get("versions")) {
+                          String v = (String) o;
+                          if (!v.startsWith(prefix) || v.contains("-")) continue;
+                          try {
+                              int n = Integer.parseInt(v.substring(prefix.length()));
+                              if (n > bestN) { bestN = n; best = v; }
+                          } catch (NumberFormatException ignored) { }
+                      }
+                      if (best != null) return best;
+                  } catch (Exception e) {
+                      log.accept("Could not list NeoForge builds (" + e.getMessage() + ")");
+                  }
+                  if (mc.equals("1.21.1")) return "21.1.220";
+                  throw new IOException("No NeoForge build found for Minecraft " + mc);
+              }
+
+              static int runProcess(List<String> cmd, Consumer<String> log) throws Exception {
+                  ProcessBuilder pb = new ProcessBuilder(cmd);
+                  pb.redirectErrorStream(true);
+                  Process pr = pb.start();
+                  try (BufferedReader r = new BufferedReader(new InputStreamReader(pr.getInputStream(), StandardCharsets.UTF_8))) {
+                      String line;
+                      while ((line = r.readLine()) != null) log.accept("  " + line);
+                  }
+                  return pr.waitFor();
+              }
+
+              static void runInstaller(File installer, File gameDir, Consumer<String> log, Runnable finish) throws Exception {
+                  File javaBin = new File(System.getProperty("java.home"), "bin/java");
+                  if (javaBin.exists() && javaBin.canExecute()) {
+                      for (String flag : new String[]{"--install-client", "--installClient"}) {
+                          log.accept("Running NeoForge installer (" + flag + ") - this can take a few minutes ...");
+                          int code = runProcess(Arrays.asList(javaBin.getPath(), "-jar", installer.getPath(), flag, gameDir.getPath()), log);
+                          if (code == 0) return;
+                          log.accept("Installer exited with code " + code);
+                      }
+                      throw new IOException("NeoForge installer failed. Make sure Java 21 is selected for 'Execute .jar'.");
+                  }
+                  // No java launcher binary found: run the installer inside this JVM instead.
+                  log.accept("Running NeoForge installer inside this JVM - this can take a few minutes ...");
+                  String mainClass;
+                  try (JarFile jf = new JarFile(installer)) {
+                      mainClass = jf.getManifest().getMainAttributes().getValue("Main-Class");
+                  }
+                  Runtime.getRuntime().addShutdownHook(new Thread(finish));
+                  URLClassLoader cl = new URLClassLoader(new URL[]{installer.toURI().toURL()}, TitanicLoader.class.getClassLoader());
+                  Method m = cl.loadClass(mainClass).getMethod("main", String[].class);
+                  m.invoke(null, (Object) new String[]{"--install-client", gameDir.getPath()});
               }
 
               @SuppressWarnings("unchecked")
-              static void install(String gameDir, String mc, Consumer<String> log) throws Exception {
-                  mc = mc.trim();
-                  String id = "Titanic-Loader-" + mc;
-
-                  log.accept("Looking up Minecraft " + mc + " ...");
-                  Map<String, Object> manifest = (Map<String, Object>) Json.parse(http(MANIFEST));
-                  String url = null;
-                  for (Object o : (List<Object>) manifest.get("versions")) {
-                      Map<String, Object> v = (Map<String, Object>) o;
-                      if (mc.equals(v.get("id"))) { url = (String) v.get("url"); break; }
-                  }
-                  if (url == null) throw new IOException("Minecraft " + mc + " does not exist.");
-                  Map<String, Object> root = (Map<String, Object>) Json.parse(http(url));
-                  String gameMain = (String) root.get("mainClass");
-
-                  // 1) our own loader core goes into libraries/ (this very jar, icon included)
-                  File lib = new File(gameDir, "libraries/titanic/loader/" + VERSION + "/loader-" + VERSION + ".jar");
-                  lib.getParentFile().mkdirs();
-                  Files.copy(selfJar().toPath(), lib.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                  log.accept("Installed loader core.");
-
-                  // 2) build ONE standalone profile: vanilla data + our main class + our library
+              static void finishProfile(File gameDir, String nf, String id, Consumer<String> log) throws Exception {
+                  File src = new File(gameDir, "versions/neoforge-" + nf + "/neoforge-" + nf + ".json");
+                  if (!src.exists()) throw new IOException("NeoForge did not create " + src.getPath());
+                  Map<String, Object> root = (Map<String, Object>) Json.parse(readAll(src));
                   root.put("id", id);
-                  root.remove("inheritsFrom");
-                  root.put("mainClass", BOOT);
-
-                  Map<String, Object> artifact = new LinkedHashMap<>();
-                  artifact.put("path", "titanic/loader/" + VERSION + "/loader-" + VERSION + ".jar");
-                  artifact.put("sha1", sha1(lib));
-                  artifact.put("size", new Raw(String.valueOf(lib.length())));
-                  artifact.put("url", "https://titanic.invalid/loader-" + VERSION + ".jar");
-                  Map<String, Object> downloads = new LinkedHashMap<>();
-                  downloads.put("artifact", artifact);
-                  Map<String, Object> libEntry = new LinkedHashMap<>();
-                  libEntry.put("name", "titanic:loader:" + VERSION);
-                  libEntry.put("downloads", downloads);
-                  List<Object> libs = (List<Object>) root.get("libraries");
-                  if (libs == null) { libs = new ArrayList<>(); root.put("libraries", libs); }
-                  libs.add(libEntry);
-
-                  // 3) client jar (only once, inside our own profile - no separate vanilla copy)
-                  File dir = new File(gameDir, "versions/" + id);
-                  dir.mkdirs();
-                  Map<String, Object> dl = (Map<String, Object>) root.get("downloads");
-                  if (dl != null && dl.get("client") != null) {
-                      Map<String, Object> client = (Map<String, Object>) dl.get("client");
-                      File jar = new File(dir, id + ".jar");
-                      if (!jar.exists()) {
-                          log.accept("Downloading Minecraft " + mc + " game file ...");
-                          download((String) client.get("url"), jar);
-                      }
-                  }
-
-                  try (Writer w = new OutputStreamWriter(new FileOutputStream(new File(dir, "titanic-main.txt")), StandardCharsets.UTF_8)) {
-                      w.write(gameMain);
-                  }
                   StringBuilder sb = new StringBuilder();
                   Json.write(root, sb);
+                  File dir = new File(gameDir, "versions/" + id);
+                  dir.mkdirs();
                   try (Writer w = new OutputStreamWriter(new FileOutputStream(new File(dir, id + ".json")), StandardCharsets.UTF_8)) {
                       w.write(sb.toString());
                   }
-                  new File(gameDir, "mods").mkdirs();
-
-                  log.accept("Wrote standalone profile '" + id + "'. No separate Minecraft install is needed.");
-                  log.accept("DONE. Put mods (Fabric, Quilt, NeoForge, Forge, plain jars) in the mods folder and select '" + id + "'.");
+                  log.accept("Created profile '" + id + "' (runs NeoForge " + nf + ").");
+                  log.accept("If this profile does not start, select 'neoforge-" + nf + "' instead - it is the same thing.");
               }
 
-              // ---------- icon (drawn in code, so it lives inside the jar - no separate file needed) ----------
+              static void install(String gameDirS, String mc, boolean isolated, boolean bundle, Consumer<String> log) throws Exception {
+                  mc = mc.trim();
+                  File gameDir = new File(gameDirS);
+                  gameDir.mkdirs();
+                  String id = "Titanic-Loader-" + mc;
+                  File modsDir = isolated ? new File(gameDir, "versions/" + id + "/mods") : new File(gameDir, "mods");
+                  modsDir.mkdirs();
+                  log.accept("Mods folder: " + modsDir.getPath());
+
+                  if (bundle) bundleMods(modsDir, mc, log);
+
+                  String nf = pickNeoForge(mc, log);
+                  log.accept("Using NeoForge " + nf);
+                  File installer = new File(gameDir, ".titanic/neoforge-" + nf + "-installer.jar");
+                  if (!installer.exists()) {
+                      log.accept("Downloading NeoForge installer ...");
+                      download(NF_MAVEN + nf + "/neoforge-" + nf + "-installer.jar", installer);
+                  }
+                  File lp = new File(gameDir, "launcher_profiles.json");
+                  if (!lp.exists()) {
+                      try (Writer w = new OutputStreamWriter(new FileOutputStream(lp), StandardCharsets.UTF_8)) {
+                          w.write("{\"profiles\":{},\"settings\":{},\"version\":3}");
+                      }
+                  }
+
+                  final boolean[] done = {false};
+                  final String fnf = nf;
+                  Runnable finish = () -> {
+                      synchronized (done) {
+                          if (done[0]) return;
+                          done[0] = true;
+                      }
+                      try {
+                          finishProfile(gameDir, fnf, id, log);
+                          log.accept("DONE. Select '" + id + "' in the launcher. Put extra mods in: " + modsDir.getPath());
+                      } catch (Exception e) {
+                          log.accept("ERROR: " + e);
+                      }
+                  };
+                  runInstaller(installer, gameDir, log, finish);
+                  finish.run();
+              }
+
+              // ---------- icon (drawn in code, packed inside the jar) ----------
               static void half(Graphics2D g, int cx, int cy, int w, double deg, int nf) {
                   AffineTransform o = g.getTransform();
                   g.translate(cx, cy);
@@ -500,8 +407,12 @@ jobs:
                       return;
                   }
                   if (a.length >= 2 || GraphicsEnvironment.isHeadless()) {
-                      if (a.length < 2) { System.out.println("Usage: java -jar TitanicLoader.jar <gameDir> <mcVersion>"); return; }
-                      install(a[0], a[1], System.out::println);
+                      if (a.length < 2) {
+                          System.out.println("Usage: java -jar TitanicLoader.jar <gameDir> <mcVersion> [isolated] [nomods]");
+                          return;
+                      }
+                      List<String> opts = Arrays.asList(a);
+                      install(a[0], a[1], opts.contains("isolated"), !opts.contains("nomods"), System.out::println);
                       return;
                   }
                   SwingUtilities.invokeLater(() -> {
@@ -510,16 +421,20 @@ jobs:
                       f.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
                       JTextField dir = new JTextField(defaultDir());
                       JTextField ver = new JTextField("1.21.1");
+                      JCheckBox bundle = new JCheckBox("Include FPS, quality-of-life and minimap mods", true);
+                      JCheckBox iso = new JCheckBox("Launcher uses per-profile mods folders (version isolation)", false);
                       JButton go = new JButton("Install Titanic Loader");
                       go.setBackground(new Color(59, 38, 20));
                       go.setForeground(new Color(240, 213, 138));
-                      JTextArea out = new JTextArea(10, 40);
+                      JTextArea out = new JTextArea(14, 44);
                       out.setEditable(false);
-                      JPanel top = new JPanel(new GridLayout(4, 1, 4, 4));
+                      JPanel top = new JPanel(new GridLayout(6, 1, 4, 4));
                       top.add(new JLabel("Game folder (.minecraft):"));
                       top.add(dir);
-                      top.add(new JLabel("Minecraft version (any version):"));
+                      top.add(new JLabel("Minecraft version:"));
                       top.add(ver);
+                      top.add(bundle);
+                      top.add(iso);
                       f.add(top, BorderLayout.NORTH);
                       f.add(new JScrollPane(out), BorderLayout.CENTER);
                       f.add(go, BorderLayout.SOUTH);
@@ -527,8 +442,9 @@ jobs:
                           go.setEnabled(false);
                           new Thread(() -> {
                               try {
-                                  install(dir.getText(), ver.getText(), s -> SwingUtilities.invokeLater(() -> out.append(s + "\n")));
-                              } catch (Exception ex) {
+                                  install(dir.getText(), ver.getText(), iso.isSelected(), bundle.isSelected(),
+                                          s -> SwingUtilities.invokeLater(() -> out.append(s + "\n")));
+                              } catch (Throwable ex) {
                                   SwingUtilities.invokeLater(() -> out.append("ERROR: " + ex + "\n"));
                               }
                               SwingUtilities.invokeLater(() -> go.setEnabled(true));
@@ -542,47 +458,14 @@ jobs:
           }
           JAVAEOF
 
-            javac --release 8 -encoding UTF-8 -d . TitanicBootstrap.java TitanicLoader.java
-            # icon is generated once and packed INSIDE the jar; only the jar is shipped
+            javac --release 8 -encoding UTF-8 -d . TitanicLoader.java
             java -Djava.awt.headless=true -cp . TitanicLoader --icon icon.png
             printf 'Main-Class: TitanicLoader\n' > manifest.txt
-            jar cfm TitanicLoader.jar manifest.txt TitanicLoader*.class titanic icon.png
+            jar cfm TitanicLoader.jar manifest.txt TitanicLoader*.class icon.png
             jar tf TitanicLoader.jar | tee jar-contents.txt
             grep -q "icon.png" jar-contents.txt
-            grep -q "titanic/loader/TitanicBootstrap.class" jar-contents.txt
-
-            echo "Self-test 1: standalone install (no vanilla pre-installed)"
-            java -Djava.awt.headless=true -jar TitanicLoader.jar "$PWD/testmc" 1.21.1
-            P=testmc/versions/Titanic-Loader-1.21.1
-            test -f $P/Titanic-Loader-1.21.1.json
-            test -f $P/Titanic-Loader-1.21.1.jar
-            test -f testmc/libraries/titanic/loader/2.1/loader-2.1.jar
-            grep -q 'titanic.loader.TitanicBootstrap' $P/Titanic-Loader-1.21.1.json
-            ! grep -q 'inheritsFrom' $P/Titanic-Loader-1.21.1.json
-            test "$(cat $P/titanic-main.txt)" = "net.minecraft.client.main.Main"
-            test ! -d testmc/versions/1.21.1
-
-            echo "Self-test 2: mod detection for every format"
-            mkdir -p mk/META-INF testmc/mods
-            echo '{"id":"fabmod"}' > mk/fabric.mod.json
-            (cd mk && jar cf ../testmc/mods/fab.jar fabric.mod.json)
-            rm mk/fabric.mod.json
-            echo '{"id":"quiltmod"}' > mk/quilt.mod.json
-            (cd mk && jar cf ../testmc/mods/quilt.jar quilt.mod.json)
-            echo 'modId="neomod"' > mk/META-INF/neoforge.mods.toml
-            (cd mk && jar cf ../testmc/mods/neo.jar META-INF/neoforge.mods.toml)
-            rm mk/META-INF/neoforge.mods.toml
-            echo 'modId="formod"' > mk/META-INF/mods.toml
-            (cd mk && jar cf ../testmc/mods/forge.jar META-INF/mods.toml)
-            java -cp TitanicLoader.jar titanic.loader.TitanicBootstrap --scan "$PWD/testmc" | tee scan.txt
-            grep -q "MOD fabric fabmod" scan.txt
-            grep -q "MOD quilt quiltmod" scan.txt
-            grep -q "MOD neoforge neomod" scan.txt
-            grep -q "MOD forge formod" scan.txt
-            echo "Self-test OK"
-
-            mkdir -p ../out
             cp TitanicLoader.jar ../out/
+            echo "BUILD OK"
           } 2>&1 | tee logs/loader-build.log
 
       - name: Upload mod loader jar
@@ -591,6 +474,18 @@ jobs:
         with:
           name: TitanicLoader-modloader
           path: out/TitanicLoader.jar
+
+      # Real install test (downloads NeoForge + mods). Failure here does NOT block the jar; read build-log.
+      - name: Self-test full install
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          cd loader_build
+          java -Djava.awt.headless=true -jar TitanicLoader.jar "$PWD/testmc" 1.21.1 2>&1 | tee ../logs/selftest.log
+          test -f testmc/versions/Titanic-Loader-1.21.1/Titanic-Loader-1.21.1.json
+          ls testmc/mods | tee -a ../logs/selftest.log
+          test "$(ls testmc/mods | wc -l)" -ge 3
+          echo "SELF-TEST OK" | tee -a ../logs/selftest.log
 
       - name: Upload log file
         if: always()
