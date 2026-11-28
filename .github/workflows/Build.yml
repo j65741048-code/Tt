@@ -53,7 +53,7 @@ jobs:
           import javax.swing.*;
 
           public class TitanicLoader {
-              static final String VERSION = "3.0";
+              static final String VERSION = "3.1";
               static final String UA = "TitanicLoader/" + VERSION + " (custom mod loader installer)";
               static final String NF_VERSIONS = "https://maven.neoforged.net/api/maven/versions/releases/net/neoforged/neoforge";
               static final String NF_MAVEN = "https://maven.neoforged.net/releases/net/neoforged/neoforge/";
@@ -324,36 +324,84 @@ jobs:
 
                   if (bundle) bundleMods(modsDir, mc, log);
 
-                  String nf = pickNeoForge(mc, log);
-                  log.accept("Using NeoForge " + nf);
-                  File installer = new File(gameDir, ".titanic/neoforge-" + nf + "-installer.jar");
-                  if (!installer.exists()) {
-                      log.accept("Downloading NeoForge installer ...");
-                      download(NF_MAVEN + nf + "/neoforge-" + nf + "-installer.jar", installer);
-                  }
-                  File lp = new File(gameDir, "launcher_profiles.json");
-                  if (!lp.exists()) {
-                      try (Writer w = new OutputStreamWriter(new FileOutputStream(lp), StandardCharsets.UTF_8)) {
-                          w.write("{\"profiles\":{},\"settings\":{},\"version\":3}");
-                      }
-                  }
-
+                  final String[] nfRef = {findInstalledNeoForge(gameDir, mc)};
                   final boolean[] done = {false};
-                  final String fnf = nf;
                   Runnable finish = () -> {
                       synchronized (done) {
                           if (done[0]) return;
                           done[0] = true;
                       }
                       try {
-                          finishProfile(gameDir, fnf, id, log);
+                          finishProfile(gameDir, nfRef[0], id, log);
                           log.accept("DONE. Select '" + id + "' in the launcher. Put extra mods in: " + modsDir.getPath());
-                      } catch (Exception e) {
+                      } catch (Throwable e) {
                           log.accept("ERROR: " + e);
                       }
                   };
-                  runInstaller(installer, gameDir, log, finish);
+
+                  if (nfRef[0] != null) {
+                      log.accept("Found NeoForge " + nfRef[0] + " already installed - skipping the NeoForge installer.");
+                  } else {
+                      nfRef[0] = pickNeoForge(mc, log);
+                      log.accept("Using NeoForge " + nfRef[0]);
+                      try {
+                          File installer = fetchInstaller(gameDir, id, nfRef[0], log);
+                          File lp = new File(gameDir, "launcher_profiles.json");
+                          if (!lp.exists()) {
+                              try (Writer w = new OutputStreamWriter(new FileOutputStream(lp), StandardCharsets.UTF_8)) {
+                                  w.write("{\"profiles\":{},\"settings\":{},\"version\":3}");
+                              }
+                          }
+                          runInstaller(installer, gameDir, log, finish);
+                      } catch (Throwable t) {
+                          log.accept("The launcher blocked the NeoForge installer: " + t);
+                          log.accept("Your mods are already downloaded. Do this once:");
+                          log.accept("1) In the launcher: Download game -> NeoForge -> " + mc + ", install it.");
+                          log.accept("2) Run Titanic Loader again. It finds NeoForge and creates the profile.");
+                          return;
+                      }
+                  }
                   finish.run();
+              }
+
+              static File fetchInstaller(File gameDir, String id, String nf, Consumer<String> log) throws IOException {
+                  File[] dirs = {new File(gameDir, ".titanic"), new File(gameDir, "versions/" + id),
+                          new File(System.getProperty("java.io.tmpdir")), new File(System.getProperty("user.dir"))};
+                  String name = "neoforge-" + nf + "-installer.jar";
+                  Throwable last = null;
+                  for (File d : dirs) {
+                      File f = new File(d, name);
+                      try {
+                          if (f.exists()) return f;
+                          log.accept("Downloading NeoForge installer to " + d.getPath() + " ...");
+                          download(NF_MAVEN + nf + "/" + name, f);
+                          return f;
+                      } catch (Throwable t) {
+                          last = t;
+                          log.accept("  cannot use " + d.getPath() + ": " + t);
+                      }
+                  }
+                  throw new IOException("No writable place for the installer: " + last);
+              }
+
+              static String findInstalledNeoForge(File gameDir, String mc) {
+                  String[] p = mc.split("\\.");
+                  if (p.length < 2) return null;
+                  String prefix = p[1] + "." + (p.length > 2 ? p[2] : "0") + ".";
+                  File[] vs = new File(gameDir, "versions").listFiles();
+                  if (vs == null) return null;
+                  String best = null; int bestN = -1;
+                  for (File v : vs) {
+                      String n = v.getName();
+                      if (!n.startsWith("neoforge-" + prefix)) continue;
+                      String ver = n.substring(9);
+                      if (ver.contains("-")) continue;
+                      try {
+                          int k = Integer.parseInt(ver.substring(prefix.length()));
+                          if (k > bestN && new File(v, n + ".json").exists()) { bestN = k; best = ver; }
+                      } catch (NumberFormatException ignored) { }
+                  }
+                  return best;
               }
 
               // ---------- icon (drawn in code, packed inside the jar) ----------
@@ -428,6 +476,8 @@ jobs:
                       go.setForeground(new Color(240, 213, 138));
                       JTextArea out = new JTextArea(14, 44);
                       out.setEditable(false);
+                      out.setLineWrap(true);
+                      out.setWrapStyleWord(true);
                       JPanel top = new JPanel(new GridLayout(6, 1, 4, 4));
                       top.add(new JLabel("Game folder (.minecraft):"));
                       top.add(dir);
